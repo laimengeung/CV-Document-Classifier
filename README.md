@@ -77,6 +77,10 @@ Read [data/cambodia/LABELING.md](data/cambodia/LABELING.md) first. In short:
 - **Use JPG, not HEIC.**
 - **Save `labels.csv` as CSV UTF-8.**
 
+`tools/redact.py` helps with this step. For each photo you draw black boxes over personal data. It saves a
+redacted, upright, metadata-free copy into `data/cambodia/images/` and starts a draft `labels.csv`. Run
+`python tools/redact.py --help` for the details.
+
 ## Running locally (quick check)
 
 The local machine has no GPU, so locally the notebooks are only run in **smoke mode**: tiny data, 1 epoch, CPU.
