@@ -1,0 +1,25 @@
+# Data, models, generated outputs (keep on Drive, not in git)
+data/
+artifacts/
+outputs/
+
+# Google Drive / OS
+desktop.ini
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Secrets
+.env
+
+# Local agent working state
+.superpowers/

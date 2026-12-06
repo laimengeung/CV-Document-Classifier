@@ -1,0 +1,20 @@
+# Core deep learning
+torch
+torchvision
+transformers            # DiT (microsoft/dit-base)
+# Data and documents
+pymupdf                 # renders PDF pages to images
+opencv-python-headless  # preprocessing chain, ORB
+scikit-learn
+pandas
+pyarrow
+huggingface_hub
+joblib
+# Explainability, demo, figures
+grad-cam
+gradio
+matplotlib
+# Last step: OCR text model
+pytesseract
+# The three small checks in tests/
+pytest
