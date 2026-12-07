@@ -49,5 +49,10 @@ def artifacts_dir() -> Path:
 
 
 def cambodia_dir() -> Path:
-    """The group's own Cambodian photo set: `data/cambodia/` (images/ + labels.csv)."""
-    return project_root() / "data" / "cambodia"
+    """The group's own Cambodian photo set: `data/cambodia/` (images/ + labels.csv).
+
+    The environment variable DOCCLF_CAMBODIA_DIR points it at another folder (relative to the project root or
+    absolute), e.g. `data/cambodia_unredacted` for a test run on photos that have not been redacted yet.
+    """
+    override = os.environ.get("DOCCLF_CAMBODIA_DIR")
+    return project_root() / override if override else project_root() / "data" / "cambodia"
