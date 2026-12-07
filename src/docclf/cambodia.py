@@ -30,10 +30,10 @@ TITLE_KEYWORDS = {
     "invoice": ["invoice", "វិក្កយបត្រ"],
     "receipt": ["receipt", "បង្កាន់ដៃ"],
     "utility_bill": ["utility", "electricity", "water_bill", "edc"],
-    "bank_statement": ["statement"],
+    "bank_statement": ["statement", "របាយការណ៍គណនី"],
     "quote": ["quotation", "quote", "សម្រង់តម្លៃ"],
-    "credit_note": ["credit_note", "credit_memo"],
-    "delivery_note": ["delivery"],
+    "credit_note": ["credit_note", "credit_memo", "ប័ណ្ណឥណទាន", "ឥណទាន"],
+    "delivery_note": ["delivery", "ប័ណ្ណប្រគល់ទំនិញ", "ប័ណ្ណដឹកជញ្ជូន"],
     "certificate": ["certificate", "វិញ្ញាបនបត្រ"],
 }
 
@@ -199,6 +199,22 @@ class FoldPlan:
     test_only_classes: set[str]   # classes too small to fine-tune on (< min_class_size photos)
 
 
+def _assign_sources(photos_by_source: dict[str, list[int]], n_folds: int, rng: random.Random) -> dict[str, int]:
+    """Whole sources to folds: largest source first, each to the fold holding the fewest photos so far
+    (seeded random choice among ties). Returns source -> fold."""
+    sources = list(photos_by_source)
+    rng.shuffle(sources)                                           # seeded tie-break ...
+    sources.sort(key=lambda s: -len(photos_by_source[s]))         # ... kept by the stable sort
+    load = [0] * n_folds
+    fold_of_source: dict[str, int] = {}
+    for s in sources:
+        least = min(load)
+        k = rng.choice([i for i in range(n_folds) if load[i] == least])
+        fold_of_source[s] = k
+        load[k] += len(photos_by_source[s])
+    return fold_of_source
+
+
 def make_folds(df: pd.DataFrame, n_folds: int = 5, pool_per_class: int = 10, max_train_per_class: int = 8,
                min_class_size: int = 5, seed: int = SEED) -> FoldPlan:
     """Build the few-shot folds, class by class (row positions refer to `df`'s order).
@@ -255,15 +271,8 @@ def make_folds(df: pd.DataFrame, n_folds: int = 5, pool_per_class: int = 10, max
         fold_of: dict[int, int] = {}          # row position -> fold
         fold_of_source: dict[str, int] = {}
         if len(pool_by_source) >= 2:
-            sources = list(pool_by_source)
-            rng.shuffle(sources)                                       # seeded tie-break ...
-            sources.sort(key=lambda s: -len(pool_by_source[s]))       # ... kept by the stable sort
-            load = [0] * n_folds
-            for s in sources:
-                least = min(load)
-                k = rng.choice([i for i in range(n_folds) if load[i] == least])
-                fold_of_source[s] = k
-                load[k] += len(pool_by_source[s])
+            fold_of_source = _assign_sources(pool_by_source, n_folds, rng)
+            for s, k in fold_of_source.items():
                 for p in pool_by_source[s]:
                     fold_of[p] = k
         else:
@@ -295,3 +304,48 @@ def make_folds(df: pd.DataFrame, n_folds: int = 5, pool_per_class: int = 10, max
         f.test = sorted(t)
     return FoldPlan(folds=folds, same_template=same_template, test_only_classes=test_only)
 
+
+
+def make_source_folds(df: pd.DataFrame, n_folds: int = 5, min_class_size: int = 5, seed: int = SEED) -> FoldPlan:
+    """Source-grouped folds that use every photo: each in-scope photo is tested in exactly one fold.
+
+    Unlike `make_folds` (a 10-photo pool per class, <= 8 training photos), this fine-tunes on everything it may:
+    - a class with >= `min_class_size` photos and >= 2 sources: whole sources go to folds (`_assign_sources`);
+      fold k tests every photo of its sources (ambiguous ones included) and trains on every *non-ambiguous*
+      photo of the class from the other folds' sources, so no source is in both train and test of a fold;
+    - a class with one source ("same-template"): its photos are dealt round-robin to folds, reported separately;
+    - a class with < `min_class_size` photos ("test-only"): its photos are dealt round-robin, never trained on;
+    - `other` (out of scope): in no train or test set.
+    Row positions refer to `df`'s order.
+    """
+    rng = random.Random(seed)
+    test_sets: list[set[int]] = [set() for _ in range(n_folds)]
+    class_rows: dict[str, list[int]] = {}
+    same_template: set[str] = set()
+    test_only: set[str] = set()
+
+    pos = pd.Series(range(len(df)), index=df.index)     # label index -> row position
+    for c in CLASSES:
+        rows_c = df[(df["label"] == c) & df["in_scope"]]
+        if rows_c.empty:
+            continue
+        all_pos = [int(pos[i]) for i in rows_c.index]
+        class_rows[c] = all_pos
+        by_source = {s: [int(pos[i]) for i in g.index] for s, g in rows_c.groupby("source", sort=True)}
+        if len(rows_c) < min_class_size or len(by_source) < 2:
+            (test_only if len(rows_c) < min_class_size else same_template).add(c)
+            dealt = sorted(all_pos)
+            rng.shuffle(dealt)
+            for j, p in enumerate(dealt):
+                test_sets[j % n_folds].add(p)
+        else:
+            for s, k in _assign_sources(by_source, n_folds, rng).items():
+                test_sets[k].update(by_source[s])
+
+    ambiguous = {int(pos[i]) for i in df.index[df["ambiguous"]]}
+    folds = []
+    for t in test_sets:
+        train = [p for c, ps in class_rows.items() if c not in test_only
+                 for p in ps if p not in t and p not in ambiguous]
+        folds.append(Fold(train=sorted(train), test=sorted(t)))
+    return FoldPlan(folds=folds, same_template=same_template, test_only_classes=test_only)

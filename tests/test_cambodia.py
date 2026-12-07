@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from docclf.cambodia import LABEL_COLUMNS, load_labels, make_folds
+from docclf.cambodia import LABEL_COLUMNS, load_labels, make_folds, make_source_folds
 
 
 def _rows() -> list[dict]:
@@ -88,6 +88,32 @@ def test_folds(fixture):
         assert tr.groupby("label").size().max() <= 8
         for c in set(tr.label) - plan.same_template:
             assert not set(tr[tr.label == c].source) & set(te[te.label == c].source)
+
+
+def test_source_folds_test_every_photo_once(fixture):
+    csv, imgs = fixture
+    df = load_labels(csv, imgs)
+    plan = make_source_folds(df)
+    tested = [p for f in plan.folds for p in f.test]
+    in_scope = [i for i in range(len(df)) if df.iloc[i].in_scope]
+    assert sorted(tested) == sorted(in_scope)            # each in-scope photo exactly once; `other` never
+    assert plan.same_template == {"utility_bill"} and plan.test_only_classes == {"quote"}
+
+
+def test_source_folds_no_leak_and_use_all_training_photos(fixture):
+    csv, imgs = fixture
+    df = load_labels(csv, imgs)
+    plan = make_source_folds(df)
+    for f in plan.folds:
+        assert not set(f.train) & set(f.test)
+        tr, te = df.iloc[f.train], df.iloc[f.test]
+        assert not tr.ambiguous.any() and not tr.label.isin(["quote", "other"]).any()
+        for c in set(df.label) - {"quote", "other"}:
+            expected = {i for i in range(len(df)) if df.iloc[i].label == c and not df.iloc[i].ambiguous
+                        and i not in f.test}
+            assert {i for i in f.train if df.iloc[i].label == c} == expected
+            if c not in plan.same_template:
+                assert not set(tr[tr.label == c].source) & set(te[te.label == c].source)
 
 
 # --- regression checks from the final review -------------------------------------------------------------------

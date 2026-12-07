@@ -10,6 +10,7 @@ between words.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Sequence
 
@@ -28,6 +29,18 @@ def ocr_image(img: Image.Image, lang: str = "eng+khm") -> str:
     """Tesseract OCR of a page (`--psm 3`: automatic page segmentation). Returns the recognised text."""
     import pytesseract   # imported here so the rest of the package works without Tesseract
     return pytesseract.image_to_string(img, lang=lang, config="--psm 3")
+
+
+_DIGITS = re.compile(r"[0-9០-៩]+")    # ASCII and Khmer digits
+
+
+def strip_digits(text: str) -> str:
+    """Replace every run of digits (ASCII 0-9 and Khmer ០-៩) with one space.
+
+    Numbers on a document (phone, account, invoice and ID numbers, amounts) say nothing about its type, and on
+    the group's unredacted photos they are personal data: stripping them keeps them out of the saved model.
+    """
+    return _DIGITS.sub(" ", text if isinstance(text, str) else "")
 
 
 OCR_MAX_SIDE = 2400   # ~300 dpi for an A4 page: plenty for Tesseract, and fast enough on a CPU
@@ -57,8 +70,10 @@ class TextClassifier:
     def fit(self, texts: Sequence[str], labels: Sequence[str],
             sample_weight: Sequence[float] | None = None) -> "TextClassifier":
         """Fit on non-blank texts only: a blank text (e.g. a scanned PDF without a text layer) says nothing about
-        the class, and keeping it would teach the model that "no words" is evidence."""
-        keep = [i for i, t in enumerate(texts) if isinstance(t, str) and t.strip()]
+        the class, and keeping it would teach the model that "no words" is evidence. Digits are stripped first
+        (`strip_digits`), so no number can become a feature."""
+        texts = [strip_digits(t) for t in texts]
+        keep = [i for i, t in enumerate(texts) if t.strip()]
         X = [texts[i] for i in keep]
         y = [labels[i] for i in keep]
         params = {}
@@ -69,7 +84,7 @@ class TextClassifier:
 
     def predict_proba(self, texts: Sequence[str]) -> np.ndarray:
         """(N, 8) probabilities, columns in CLASSES order (0 for classes not seen in fit)."""
-        p = self.pipeline.predict_proba([t if isinstance(t, str) else "" for t in texts])
+        p = self.pipeline.predict_proba([strip_digits(t) for t in texts])
         out = np.zeros((len(p), len(CLASSES)))
         for j, c in enumerate(self.pipeline.classes_):
             out[:, CLASS_TO_IDX[c]] = p[:, j]
@@ -101,3 +116,14 @@ def tune_fusion_weight(p_img: np.ndarray, p_txt: np.ndarray, y_true: Sequence,
             best_w, best_f1 = float(w), f1
     return best_w
 
+
+
+def loo_fusion_weights(p_img: np.ndarray, p_txt: np.ndarray, y_true: Sequence,
+                       fold_ids: Sequence[int]) -> dict[int, float]:
+    """Leave-one-fold-out fusion weights: for each fold k, `tune_fusion_weight` on the rows of all *other* folds.
+
+    The weight used to score fold k never sees fold k's labels, so the fused score is not tuned on its own test set.
+    """
+    p_img, p_txt, y, folds = np.asarray(p_img), np.asarray(p_txt), np.asarray(list(y_true), dtype=object),         np.asarray(fold_ids)
+    return {int(k): tune_fusion_weight(p_img[folds != k], p_txt[folds != k], y[folds != k])
+            for k in np.unique(folds)}
