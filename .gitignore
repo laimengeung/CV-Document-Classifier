@@ -1,5 +1,12 @@
-# Data, models, generated outputs (keep on Drive, not in git)
-data/
+# Hand-picked Data
+data/*
+!data/cambodia/
+data/cambodia/*
+!data/cambodia/LABELING.md
+!data/cambodia/labels_template.csv
+!data/cambodia/labels.csv
+
+# Models and generated outputs (keep on Drive, not in git)
 artifacts/
 outputs/
 
