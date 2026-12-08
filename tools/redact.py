@@ -7,7 +7,9 @@ addresses, barcodes, QR codes...); each box is filled solid black. Press Enter t
 - given a unique name: <prefix>_001.jpg, <prefix>_002.jpg, ...
 
 With --label, a draft row for each saved photo is appended to labels.csv; source, printed_title and
-ambiguous are left for a person to fill in. Progress is recorded in redaction_log.csv next to the
+ambiguous are left for a person to fill in. With --labels-from, the row for each saved photo is copied from a
+per-photo draft (data/cambodia/labels_draft.csv, keyed by the original's path) instead, and the window title
+shows that draft's "redact" hint: what personal data to black out. Progress is recorded in redaction_log.csv next to the
 destination folder, so you can quit at any time and continue later: images already handled are not asked
 again.
 
@@ -23,6 +25,8 @@ Usage (from the project root):
     python tools/redact.py document_dataset/electricity_bill data/cambodia/images --prefix elec \
         --label utility_bill --subtype electricity --source EDC
     python tools/redact.py document_dataset/receipts data/cambodia/images --prefix rec --label receipt
+    python tools/redact.py document_dataset/invoice data/cambodia/images --prefix inv \
+        --labels-from data/cambodia/labels_draft.csv
 """
 from __future__ import annotations
 
@@ -82,6 +86,12 @@ def next_number(dest: Path, prefix: str) -> int:
     pattern = re.compile(rf"^{re.escape(prefix)}_(\d+)\.jpg$", re.IGNORECASE)
     used = [int(m.group(1)) for p in dest.glob("*.jpg") if (m := pattern.match(p.name))] if dest.exists() else []
     return max(used, default=0) + 1
+
+
+def read_draft(draft_path: Path, root: Path) -> dict[str, dict]:
+    """Per-photo draft labels, keyed by the resolved path of `original` (written relative to `root`)."""
+    with open(draft_path, encoding="utf-8-sig", newline="") as f:
+        return {str((root / row["original"]).resolve()): row for row in csv.DictReader(f)}
 
 
 def read_log(log_path: Path) -> set[str]:
@@ -169,7 +179,8 @@ def ask_boxes(img: Image.Image, title: str) -> tuple[str, list[tuple[int, int, i
 # Main loop
 # ---------------------------------------------------------------------------------------------------------------
 
-def run(source: Path, dest: Path, prefix: str, label: str | None, subtype: str, src_name: str, ask=ask_boxes) -> None:
+def run(source: Path, dest: Path, prefix: str, label: str | None, subtype: str, src_name: str, ask=ask_boxes,
+        draft: dict[str, dict] | None = None) -> None:
     dest.mkdir(parents=True, exist_ok=True)          # also creates the folder for the log and labels.csv
     log_path = dest.parent / "redaction_log.csv"
     labels_path = dest.parent / "labels.csv"
@@ -184,7 +195,11 @@ def run(source: Path, dest: Path, prefix: str, label: str | None, subtype: str, 
 
     n = next_number(dest, prefix)
     for i, path in enumerate(todo, start=1):
-        action, boxes, img = ask(load_upright(path), f"{i}/{len(todo)}  {path.name}")
+        row = draft.get(str(path.resolve())) if draft is not None else None
+        if draft is not None and row is None:
+            print(f"{path.name}: not in the draft labels; it will be saved without a labels.csv row")
+        hint = f"  |  redact: {row['redact']}" if row and row.get("redact") else ""
+        action, boxes, img = ask(load_upright(path), f"{i}/{len(todo)}  {path.name}{hint}")
         if action == "quit":
             print("stopped; run the same command again to continue")
             break
@@ -193,10 +208,15 @@ def run(source: Path, dest: Path, prefix: str, label: str | None, subtype: str, 
             saved = f"{prefix}_{n:03d}.jpg"
             save_clean(apply_boxes(img, boxes), dest / saved)
             n += 1
-            if label:
+            origin = f"from {path.parent.name}/{path.name}"
+            if row:
+                notes = f"{row['notes']}; {origin}" if row.get("notes") else origin
+                append_row(labels_path, LABEL_COLUMNS, {
+                    **{c: row.get(c, "") for c in LABEL_COLUMNS}, "filename": saved, "notes": notes}, bom=True)
+            elif label:
                 append_row(labels_path, LABEL_COLUMNS, {
                     "filename": saved, "label": label, "subtype": subtype, "source": src_name,
-                    "printed_title": "", "ambiguous": "", "notes": f"from {path.parent.name}/{path.name}"},
+                    "printed_title": "", "ambiguous": "", "notes": origin},
                     bom=True)
         append_row(log_path, LOG_COLUMNS, {"original": str(path.resolve()), "saved": saved, "boxes": len(boxes)})
         print(f"{path.name}: " + (f"saved as {saved} with {len(boxes)} box(es)" if saved else "skipped"))
@@ -211,12 +231,17 @@ def main() -> None:
     ap.add_argument("--label", choices=LABELS, help="also append a draft labels.csv row with this label")
     ap.add_argument("--subtype", default="", choices=["", "electricity", "water"], help="utility bills only")
     ap.add_argument("--source", dest="src_name", default="", help="issuer, if the whole folder has one (e.g. EDC)")
+    ap.add_argument("--labels-from", type=Path, help="per-photo draft labels (e.g. data/cambodia/labels_draft.csv); "
+                    "its row for each saved photo goes to labels.csv")
     args = ap.parse_args()
     if not args.source.is_dir():
         sys.exit(f"not a folder: {args.source}")
     if args.subtype and args.label != "utility_bill":
         sys.exit("--subtype is only for --label utility_bill")
-    run(args.source, args.dest, args.prefix, args.label, args.subtype, args.src_name)
+    if args.labels_from and (args.label or args.subtype or args.src_name):
+        sys.exit("--labels-from replaces --label/--subtype/--source; give one or the other")
+    draft = read_draft(args.labels_from, Path(__file__).resolve().parents[1]) if args.labels_from else None
+    run(args.source, args.dest, args.prefix, args.label, args.subtype, args.src_name, draft=draft)
 
 
 if __name__ == "__main__":
