@@ -1,6 +1,8 @@
-"""Gradio demo: upload a photo of a business document, get its type.
+"""Gradio demo: upload a BATCH of business-document photos, get each one's type.
 
-What the demo shows, step by step:
+What the demo shows:
+0. a table with one prediction per file (fusion if available), a per-class summary and a CSV download;
+   click a row to see, for that document:
 1. the corrected page (page detection + perspective warp, the same preprocessing as the Cambodian evaluation);
 2. the top-3 classes from the image model chosen in the dropdown: ResNet-50 or DiT, fine-tuned on the group's
    Cambodian photos (notebook 04, section 9);
@@ -148,8 +150,9 @@ class Predictor:
             print(f"WARNING: OCR failed ({type(e).__name__}: {e}); showing the image model only")
             return None
 
-    def predict(self, img, label: str, text: str | None = None) -> DemoResult:
-        """Classify one photo with the model behind `label`; `text` is its OCR text from `read_text`, if any."""
+    def predict(self, img, label: str, text: str | None = None, with_cam: bool = True) -> DemoResult:
+        """Classify one photo with the model behind `label`; `text` is its OCR text from `read_text`, if any.
+        `with_cam=False` skips the Grad-CAM (the batch table does not need it)."""
         spec, model = self.specs[label], self.models[label]
         page = prepare_photo(_to_photo(img), self.variant)     # corrected page at the training-page scale
         x = self.transforms[label](page).unsqueeze(0).to(self.device)
@@ -157,7 +160,7 @@ class Predictor:
             p_img = torch.softmax(model(x).float(), dim=1)[0].cpu().numpy()
 
         cam = None
-        if spec.model_name != "dit_base":
+        if with_cam and spec.model_name != "dit_base":
             cam = gradcam_overlay(model, spec.model_name, x, page, int(p_img.argmax()))
 
         text_probs = fused_probs = None
@@ -168,46 +171,166 @@ class Predictor:
         return DemoResult(page, _as_dict(p_img), cam, text_probs, fused_probs)
 
 
+BATCH_COLUMNS = ["File", "Prediction", "Confidence", "Top-3", "Source"]
+COMPARE_COLUMNS = ["Image only", "Image-only conf.", "Same?"]   # added when the text model is on
+
+
+def batch_columns(with_text: bool) -> list[str]:
+    return BATCH_COLUMNS + COMPARE_COLUMNS if with_text else BATCH_COLUMNS
+SUMMARY_COLUMNS = ["Class", "Documents"]
+
+
+def unique_names(paths: list[str]) -> dict[str, str]:
+    """Display name -> path; a repeated file name gets its position appended so every row is addressable."""
+    out: dict[str, str] = {}
+    for i, p in enumerate(paths, 1):
+        name = Path(p).name
+        out[name if name not in out else f"{name} ({i})"] = p
+    return out
+
+
+def _top3(probs: dict[str, float]) -> str:
+    return ", ".join(f"{c} {v:.0%}" for c, v in sorted(probs.items(), key=lambda kv: -kv[1])[:3])
+
+
+def result_row(name: str, r: DemoResult, with_text: bool = False) -> list:
+    """One table row: the fusion's verdict when the text model ran, else the image model's.
+    With the text model on, the image-only verdict is added next to it so the two can be compared."""
+    probs, source = (r.fused_probs, "image + text") if r.fused_probs else (r.image_probs, "image")
+    best = max(probs, key=probs.get)
+    row = [name, best, f"{probs[best]:.1%}", _top3(probs), source]
+    if with_text:
+        img = max(r.image_probs, key=r.image_probs.get)
+        row += [img, f"{r.image_probs[img]:.1%}", ("yes" if img == best else "NO") if r.fused_probs else ""]
+    return row
+
+
+def agreement_note(rows: list[list]) -> str:
+    """'Image only and image + text agree on 7 of 9 documents' (empty without comparison columns)."""
+    cmp_ = [r for r in rows if len(r) > len(BATCH_COLUMNS) and r[-1] in ("yes", "NO")]
+    if not cmp_:
+        return ""
+    same = sum(r[-1] == "yes" for r in cmp_)
+    return f"Image only vs image + text: same answer on **{same} of {len(cmp_)}** documents. Differences are marked NO."
+
+
+def classify_batch(predictor: Predictor, names: dict[str, str], label: str, texts: dict[str, str | None],
+                   progress=None) -> list[list]:
+    """Classify every file; a file that cannot be read becomes an 'error' row and never stops the batch."""
+    rows = []
+    with_text = getattr(predictor, "has_text", False)
+    items = list(names.items())
+    for i, (name, path) in enumerate(items):
+        if progress is not None:
+            progress((i, len(items)), desc=f"Classifying {name}")
+        try:
+            rows.append(result_row(name, predictor.predict(path, label, texts.get(path), with_cam=False), with_text))
+        except Exception as e:
+            rows.append([name, "error", "", f"{type(e).__name__}: {e}", ""] + [""] * (len(COMPARE_COLUMNS) if with_text else 0))
+    return rows
+
+
+def class_counts(rows: list[list]) -> list[list]:
+    """[class, count] for every class that was predicted, most frequent first (errors last)."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row[1]] = counts.get(row[1], 0) + 1
+    return sorted(counts.items(), key=lambda kv: (kv[0] == "error", -kv[1], kv[0]))
+
+
+def write_csv(rows: list[list], columns: list[str] = BATCH_COLUMNS) -> str | None:
+    """The results table as a CSV in a temp file (None for an empty table)."""
+    if not rows:
+        return None
+    import csv
+    import tempfile
+    f = tempfile.NamedTemporaryFile("w", suffix=".csv", prefix="predictions_", delete=False, newline="",
+                                    encoding="utf-8-sig")
+    with f:
+        w = csv.writer(f)
+        w.writerow(columns)
+        w.writerows(rows)
+    return f.name
+
+
 def build_ui(predictor: Predictor):
-    """The Gradio page: model dropdown, one upload, the corrected page, the labels and the heat map."""
+    """The Gradio page: model dropdown, a multi-file upload, the results table with a summary and CSV export,
+    and a detail view (corrected page, Grad-CAM, text/fusion) for the row you click."""
     import gradio as gr
 
     first = predictor.labels[0]
     with gr.Blocks(title="Business document classifier") as demo:
-        gr.Markdown("## Business document classifier\nUpload a photo or scan of an invoice, receipt, utility bill, "
-                    "bank statement, quote, credit note, delivery note or certificate.")
+        gr.Markdown("## Business document classifier (batch)\nUpload many photos or scans of business documents "
+                    "(invoice, receipt, utility bill, bank statement, quote, credit note, delivery note, "
+                    "certificate) and get one prediction per file. Click a row to see why.")
         choice = gr.Dropdown(predictor.labels, value=first, label="Image model")
-        ocr_text = gr.State(None)
+        upload = gr.File(file_count="multiple", file_types=["image"], type="filepath", label="Document photos")
+        ocr_texts = gr.State({})      # path -> OCR text, computed once per upload
         with gr.Row():
-            upload = gr.Image(type="filepath", label="Document photo")
+            table = gr.Dataframe(headers=batch_columns(predictor.has_text), value=[], interactive=False, wrap=True, scale=3,
+                                 label="Predictions (click a row for details)")
+            with gr.Column(scale=1):
+                summary = gr.Dataframe(headers=SUMMARY_COLUMNS, value=[], interactive=False, label="Summary")
+                agree = gr.Markdown(visible=predictor.has_text)
+                csv_file = gr.File(label="Download CSV", interactive=False)
+        gr.Markdown("### Detail")
+        with gr.Row():
             page = gr.Image(type="pil", label="Corrected page (what the model sees)")
-        with gr.Row():
-            image_label = gr.Label(num_top_classes=3, label="Image model")
             with gr.Column():
                 is_dit = predictor.specs[first].model_name == "dit_base"
                 cam = gr.Image(type="pil", label="Grad-CAM: where the model looked", visible=not is_dit)
                 cam_note = gr.Markdown(NO_CAM_NOTE, visible=is_dit)
-        with gr.Row(visible=predictor.has_text):
-            text_label = gr.Label(num_top_classes=3, label="Text model (OCR)")
-            fused_label = gr.Label(num_top_classes=3, label="Fusion (image + text)")
+        with gr.Row():
+            image_label = gr.Label(num_top_classes=3, label="Image model")
+            with gr.Row(visible=predictor.has_text):
+                text_label = gr.Label(num_top_classes=3, label="Text model (OCR)")
+                fused_label = gr.Label(num_top_classes=3, label="Fusion (image + text)")
 
-        def show(path, label, text):
+        def run(paths, label, texts, progress=gr.Progress()):
+            rows = classify_batch(predictor, unique_names(paths or []), label, texts, progress)
+            return rows, class_counts(rows), write_csv(rows, batch_columns(predictor.has_text)), agreement_note(rows)
+
+        def on_upload(paths, label, progress=gr.Progress()):
+            paths = paths or []
+            texts = {p: predictor.read_text(p) for p in paths} if predictor.has_text else {}
+            return [texts] + list(run(paths, label, texts, progress))
+
+        def on_model(paths, label, texts, progress=gr.Progress()):
             dit = predictor.specs[label].model_name == "dit_base"
-            vis = [gr.update(visible=not dit), gr.update(visible=dit)]
-            fused_title = gr.update(label=f"Fusion (image weight {predictor.weight(label):.1f})")
+            return list(run(paths, label, texts, progress)) + [gr.update(visible=not dit), gr.update(visible=dit)]
+
+        def clicked_name(table_value, evt) -> str | None:
+            """File name of the clicked row: from the event's row, else from the table at the clicked index."""
+            if evt is None:
+                return None
+            if getattr(evt, "row_value", None):
+                return evt.row_value[0]
+            try:
+                row = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+                return table_value.iloc[row, 0] if hasattr(table_value, "iloc") else table_value[row][0]
+            except Exception:
+                return None
+
+        def detail(paths, label, texts, table_value, evt):
+            path = unique_names(paths or []).get(clicked_name(table_value, evt))
+            dit = predictor.specs[label].model_name == "dit_base"
             if path is None:
-                return [None, None, gr.update(value=None, visible=not dit), vis[1], None, fused_title]
-            r = predictor.predict(path, label, text)
-            return [r.page, r.image_probs, gr.update(value=r.cam, visible=not dit), vis[1], r.text_probs,
-                    gr.update(value=r.fused_probs, label=f"Fusion (image weight {predictor.weight(label):.1f})")]
+                return [None, None, None, gr.update(visible=dit), None, None]
+            try:
+                r = predictor.predict(path, label, texts.get(path))
+            except Exception as e:
+                raise gr.Error(f"Cannot read {Path(path).name}: {e}")
+            return [r.page, r.cam, r.image_probs, gr.update(visible=dit), r.text_probs, r.fused_probs]
 
-        def on_upload(path, label):
-            text = predictor.read_text(path) if path is not None else None
-            return [text] + show(path, label, text)
+        # Gradio finds the click event by its type hint; with `from __future__ import annotations` hints are strings
+        # that cannot see this function's local `gr`, so the hint is set explicitly (else evt is None).
+        detail.__annotations__ = {"evt": gr.SelectData}
 
-        outputs = [page, image_label, cam, cam_note, text_label, fused_label]
-        upload.change(on_upload, inputs=[upload, choice], outputs=[ocr_text] + outputs)
-        choice.change(show, inputs=[upload, choice, ocr_text], outputs=outputs)
+        upload.change(on_upload, inputs=[upload, choice], outputs=[ocr_texts, table, summary, csv_file, agree])
+        choice.change(on_model, inputs=[upload, choice, ocr_texts],
+                      outputs=[table, summary, csv_file, agree, cam, cam_note])
+        table.select(detail, inputs=[upload, choice, ocr_texts, table],
+                     outputs=[page, cam, image_label, cam_note, text_label, fused_label])
     return demo
 
 
